@@ -60,7 +60,8 @@ spec:
           value: {{ .Values.dolidock.doliDbHostPort | quote }}
         - name: DOLI_URL_ROOT
           value: {{ .Values.dolidock.doliUrlRoot }}
-        {{- if or (eq .Values.dolidock.phpDebug "1") (eq .Values.dolidock.phpDebug 1) (eq .Values.dolidock.phpDebug true) }}
+        {{- /* As text: comparing a string with a number stops the rendering, so "0" was refused. */}}
+        {{- if has (toString .Values.dolidock.phpDebug) (list "1" "true") }}
         - name: PHP_DEBUG
           value: "1"
         {{- end }}
@@ -94,6 +95,15 @@ spec:
           value: {{ .Values.dolidock.s3Cryptoken  | quote}}
         - name: DOLI_INIT_FROM_S3
           value: {{ .Values.dolidock.doliInitFromS3 | quote }}
+        {{- if .Values.dolidock.doliInstanceUniqueId }}
+        # Key of the encrypted bank details, see values.yaml. Absent, the image computes it from
+        # the address, as before. On an instance in use, the old key must follow the new one.
+        - name: DOLI_INSTANCE_UNIQUE_ID
+          valueFrom:
+            secretKeyRef:
+              key: DOLI_INSTANCE_UNIQUE_ID
+              name: dolidock
+        {{- end }}
         - name: S3_DOLIDOCK_FILE
           value: {{ .Values.dolidock.s3DolidockFile | quote }}
         - name: WORKDIR

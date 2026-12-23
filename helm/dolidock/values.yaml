@@ -25,7 +25,13 @@ dolidock:
   s3Region: "random-region"
   s3Cryptoken: "random-cryptoken"
   s3DolidockFile: ""
+  # Only acts on an empty database: it can stay "true".
   doliInitFromS3: "false"
+  # Key used by Dolibarr to encrypt bank details and stored passwords (needs image 24.0.2.2).
+  # Empty: computed from doliUrlRoot, so these data become unreadable if the address changes.
+  # New instance: openssl rand -hex 20. Instance with data: "new,old", as Dolibarr encrypts with
+  # the first key and tries the others to decrypt.
+  doliInstanceUniqueId: ""
   imagePullPolicy: IfNotPresent 
   updateStrategy: RollingUpdate # Recreate | RollingUpdate
   autobackupJob: false
@@ -165,6 +171,8 @@ flex-smtpd:
       memory: "50Mi"
   type: ClusterIP
 ingress:
+  # false when the only way in is the Cloudflare tunnel: phpMyAdmin is then not published either.
+  enabled: true
   ingressClassName: nginx
   tls:
     certIssuer: ""

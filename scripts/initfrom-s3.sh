@@ -1,80 +1,90 @@
 #!/bin/bash
-BACKUP_DIR="/var/www/dolidock/documents/admin/backup"
-FILESTOR_DIR=/var/www/dolidock/documents
+# Restores a new Dolibarr from the most recent backup of an S3 folder.
+#
+# Called by docker-run.sh at the first start only, when DOLI_INIT_FROM_S3 is true and the
+# database is empty. The backup is a tar.xz holding one SQL dump (*.sql) and documents/, with
+# an optional MANIFEST.json, encrypted by openssl when its name ends with .enc.
+#
+# Exits with a non-zero status at the first problem. docker-run.sh then stops the container
+# instead of locking the installation, so that a missing backup or a wrong key shows as a
+# failing pod, and not as an empty Dolibarr that looks healthy.
+set -euo pipefail
 
-# test if variables DOLI_DB_HOST, DOLI_DB_USER, MYSQL_ROOT_PASSWORD, DOLI_DB_PASSWORD are set
-if [ -z "${DOLI_DB_HOST}" ] || [ -z "${DOLI_DB_USER}" ] || [ -z "${MYSQL_ROOT_PASSWORD}" ] || [ -z "${DOLI_DB_PASSWORD}" ]; then
-    echo "MYSQL_ROOT_PASSWORD, DOLI_DB_HOST, DOLI_DB_USER, DOLI_DB_PASSWORD are not set"
-    exit 1
-fi
-# default database port is 5432
+FILESTOR_DIR=/var/www/dolidock/documents
+# Present while a restore is running. A container killed halfway leaves a database that already
+# answers queries: without this file, the next start would take it for a complete one.
+MARKER=${FILESTOR_DIR}/.restore-in-progress
 DOLI_DB_HOST_PORT=${DOLI_DB_HOST_PORT:-3306}
 
-# Test if we can connect to database with mysql
-if ! mysql -h ${DOLI_DB_HOST} -P ${DOLI_DB_HOST_PORT} -u root -p${MYSQL_ROOT_PASSWORD} -e "SHOW DATABASES;" > /dev/null 2>&1; then
-    echo "Could not connect to the database"
-    exit 1
+fail() { echo "[RESTORE] ERROR: $*" >&2; exit 1; }
+
+# S3_REGION is not required: mc finds it by itself.
+for name in DOLI_DB_HOST DOLI_DB_NAME MYSQL_ROOT_PASSWORD S3_BUCKET S3_ACCESS_KEY S3_SECRET_KEY S3_ENDPOINT S3_PATH; do
+    [ -n "${!name:-}" ] || fail "$name is not set"
+done
+
+# The password goes through the environment: arguments are visible in the list of processes.
+sql() { MYSQL_PWD="${MYSQL_ROOT_PASSWORD}" mysql -h "${DOLI_DB_HOST}" -P "${DOLI_DB_HOST_PORT}" -u root "$@"; }
+
+# The dump drops each table before creating it. Last protection against running this script on
+# a database in use: tables are only accepted when they come from an interrupted restore.
+tables=$(sql -N -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='${DOLI_DB_NAME}'") || fail "could not connect to the database"
+if [ "$tables" != 0 ] && [ ! -f "$MARKER" ]; then
+    fail "the database ${DOLI_DB_NAME} already holds $tables tables, nothing was changed"
 fi
 
-# test if variables S3_BUCKET, S3_ACCESS_KEY, S3_SECRET_KEY, S3_ENDPOINT, S3_REGION, S3_PATH are set
-if [ -z "${S3_BUCKET}" ] || [ -z "${S3_ACCESS_KEY}" ] || [ -z "${S3_SECRET_KEY}" ] || [ -z "${S3_ENDPOINT}" ] || [ -z "${S3_PATH}" ]; then
-    echo "S3_BUCKET, S3_ACCESS_KEY, S3_SECRET_KEY, S3_ENDPOINT, S3_REGION, S3_PATH are not set"
-    exit 1
-fi
-
-# test if mc is installed
-if [ -z "$(which mc)" ]; then
-    echo "mc is not installed"
-    exit 1
-fi
-
-#  Test if mc alias s3backup exists
-if [ -z "$(mc alias list | grep s3backup)" ]; then
-    echo "s3backup alias not found"
-    echo "create s3backup alias"
-    mc alias set s3backup ${S3_ENDPOINT} ${S3_ACCESS_KEY} ${S3_SECRET_KEY}
-fi
-
-# create a backup directory
-mkdir -p ${BACKUP_DIR}
-
-# Find latest backup file in s3 if S3_DOLIDOCK_FILE is not set
-if [ -z "${S3_DOLIDOCK_FILE}" ]; then
-    LATEST_BACKUP=$(mc ls s3backup/${S3_BUCKET}/${S3_PATH} | sort -r | head -n 1 | awk '{print $6}')
-else
-    LATEST_BACKUP=${S3_DOLIDOCK_FILE}
-fi
-mc cp s3backup/${S3_BUCKET}/${S3_PATH}/${LATEST_BACKUP} ${BACKUP_DIR}/${LATEST_BACKUP}
-
-# If the backup extension is .enc, decrypt it
-if [ "${LATEST_BACKUP##*.}" == "enc" ]; then
-    LATEST_BACKUP_BASE=$(echo $LATEST_BACKUP | sed 's/.enc//')
-    DECRYPT=""
-    if [ -n "$CRYPTOKEN" ]; then
-        echo "Archive is encrypted, decrypting"
-        DECRYPT="-pass pass:$CRYPTOKEN"
-    else
-        echo "CRYPTOKEN is not set but backup file is encrypted"
-        exit 1
-    fi
-    openssl aes-256-cbc -a -d -md sha256 $DECRYPT -in ${BACKUP_DIR}/${LATEST_BACKUP} -out - >${BACKUP_DIR}/${LATEST_BACKUP_BASE}
-    rm -f ${BACKUP_DIR}/${LATEST_BACKUP}
-    LATEST_BACKUP=${LATEST_BACKUP_BASE}
-fi
-# Unzip the backup file to /tmp
+# Everything is unpacked outside the volume, and removed whatever happens: it is the whole
+# accounting in clear text.
 TMP_DIR=$(mktemp -d)
-tar -C ${TMP_DIR} -xJf ${BACKUP_DIR}/${LATEST_BACKUP}
+trap 'rm -rf "$TMP_DIR"' EXIT
 
+mc alias set s3backup "${S3_ENDPOINT}" "${S3_ACCESS_KEY}" "${S3_SECRET_KEY}" >/dev/null || fail "S3 refused the connection"
+BACKUP=${S3_DOLIDOCK_FILE:-}
+if [ -z "$BACKUP" ]; then
+    # Lines start with the date, so the last one is the newest object, whatever its name.
+    # Sub-folders end with a slash and are ignored.
+    BACKUP=$(mc ls "s3backup/${S3_BUCKET}/${S3_PATH}/" | { grep -v '/$' || true; } | sort | tail -n 1 | awk '{print $NF}')
+fi
+[ -n "$BACKUP" ] || fail "no backup in ${S3_BUCKET}/${S3_PATH}"
+echo "[RESTORE] ${BACKUP}"
+mc cp --quiet "s3backup/${S3_BUCKET}/${S3_PATH}/${BACKUP}" "${TMP_DIR}/archive" >/dev/null || fail "download failed"
 
+if [ "${BACKUP##*.}" = enc ]; then
+    [ -n "${CRYPTOKEN:-}" ] || fail "the backup is encrypted but CRYPTOKEN is not set"
+    # Same parameters as the script that makes the backups: do not change one without the other.
+    openssl aes-256-cbc -a -d -md sha256 -pass env:CRYPTOKEN -in "${TMP_DIR}/archive" -out "${TMP_DIR}/clear" 2>/dev/null || fail "decryption failed, wrong CRYPTOKEN?"
+    mv "${TMP_DIR}/clear" "${TMP_DIR}/archive"
+fi
+mkdir "${TMP_DIR}/x"
+tar -C "${TMP_DIR}/x" -xJf "${TMP_DIR}/archive" || fail "the archive is damaged"
+rm -f "${TMP_DIR}/archive"
 
+# Any name is accepted, as long as there is no doubt about which dump to load.
+shopt -s nullglob
+dumps=("${TMP_DIR}"/x/*.sql)
+[ "${#dumps[@]}" = 1 ] || fail "expected one .sql file in the archive, found ${#dumps[@]}"
+[ -d "${TMP_DIR}/x/documents" ] || fail "documents/ is missing from the archive"
+# mysqldump writes this line last: without it, the dump was cut and tables are missing.
+tail -n 3 "${dumps[0]}" | grep -q '^-- Dump completed' || fail "the SQL dump is incomplete"
+if [ -f "${TMP_DIR}/x/MANIFEST.json" ]; then
+    want=$(sed -n 's/.*"sql_sha256": *"\([0-9a-f]*\)".*/\1/p' "${TMP_DIR}/x/MANIFEST.json")
+    [ -z "$want" ] || [ "$want" = "$(sha256sum "${dumps[0]}" | cut -d ' ' -f 1)" ] || fail "the SQL dump does not match MANIFEST.json"
+fi
 
-# Restore the database from the dump
-echo "Restore the database from the dump this may take a while..."
-mysql -h ${DOLI_DB_HOST} -P ${DOLI_DB_HOST_PORT} -u root -p${MYSQL_ROOT_PASSWORD} < ${TMP_DIR}/backup-dolly.sql
+touch "$MARKER"
+echo "[RESTORE] loading the database, this may take a while..."
+# The dump names the database it comes from. These two statements are removed so that it goes
+# to DOLI_DB_NAME, which may differ. They cannot match data: mysqldump writes line breaks of
+# texts as \n, so a line never starts inside a value.
+sed -e '/^CREATE DATABASE /d' -e '/^USE `/d' "${dumps[0]}" | sql "${DOLI_DB_NAME}" || fail "loading the database failed"
 
-echo "Restore filestore"
-# Remove the filestore directory
-mkdir -p ${FILESTOR_DIR}
-cp -r ${TMP_DIR}/documents/* ${FILESTOR_DIR}/
-rm -rf ${TMP_DIR}
-rm -f ${BACKUP_DIR}/${LATEST_BACKUP}
+echo "[RESTORE] copying the documents..."
+# "/." also takes hidden files, and works with an empty folder.
+cp -r "${TMP_DIR}/x/documents/." "${FILESTOR_DIR}/"
+# This script runs as root, after docker-run.sh has set the owners: without this, Dolibarr could
+# not write into the restored folders until the next restart.
+chown -R www-data:www-data "${FILESTOR_DIR}"
+# The archive holds the lock of the original instance. docker-run.sh creates it again once the
+# schema is up to date; keeping it here would skip that step if the container stopped now.
+rm -f "${FILESTOR_DIR}/install.lock" "$MARKER"
+echo "[RESTORE] done"

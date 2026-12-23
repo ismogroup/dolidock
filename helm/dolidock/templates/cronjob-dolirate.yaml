@@ -1,3 +1,5 @@
+{{- /* Calls the dolirate pod: without it, the job would fail every day. */}}
+{{- if .Values.dolirate.replicas }}
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -44,3 +46,4 @@ spec:
             - --output-document=-
             - http://dolirate:3000/updaterates
           restartPolicy: OnFailure
+{{- end }}

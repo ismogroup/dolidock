@@ -27,6 +27,8 @@ function get_env_value() {
   exit 0
 }
 
+# Writes the PHP and Dolibarr settings and fixes the owners of the files. Runs at every start:
+# conf.php is not in a volume, so it is always built from the variables of the container.
 function initDolibarr() {
   local CURRENT_UID=$(id -u www-data)
   local CURRENT_GID=$(id -g www-data)
@@ -55,7 +57,11 @@ EOF
   fi
 
   if [[ ! -f /var/www/dolidock/html/conf/conf.php ]]; then
-    UNIQUE_ID=$(echo "$DOLI_URL_ROOT" | sha1sum | cut -d ' ' -f 1)
+    # Dolibarr encrypts bank details and stored passwords with this identifier. Computed from the
+    # address, as it always was, it makes them unreadable when the address changes:
+    # DOLI_INSTANCE_UNIQUE_ID fixes it. To replace it, give "new,old": Dolibarr encrypts with the
+    # first key and also tries the others to decrypt.
+    UNIQUE_ID=$(get_env_value 'DOLI_INSTANCE_UNIQUE_ID' "$(echo "$DOLI_URL_ROOT" | sha1sum | cut -d ' ' -f 1)")
     echo "[INIT] => update Dolibarr Config ..."
     cat >/var/www/dolidock/html/conf/conf.php <<EOF
 <?php
@@ -111,6 +117,8 @@ EOF
   fi
 }
 
+# Waits until the database accepts the account of Dolibarr. There is no limit: both start
+# together, and MySQL needs a minute to create its files the first time.
 function waitForDataBase() {
   r=1
 
@@ -124,12 +132,15 @@ function waitForDataBase() {
   done
 }
 
+# Closes the web installer, which would otherwise let any visitor set up Dolibarr again. The
+# lock is in the volume and also tells the next start that there is nothing to install.
 function lockInstallation() {
   touch /var/www/dolidock/documents/install.lock
   chown www-data:www-data /var/www/dolidock/documents/install.lock
   chmod 400 /var/www/dolidock/documents/install.lock
 }
 
+# Creates an empty Dolibarr: tables, reference data, administrator account and first settings.
 function initializeDatabase() {
   for fileSQL in /var/www/dolidock/html/install/mysql/tables/*.sql; do
     if [[ ${fileSQL} != *.key.sql ]]; then
@@ -173,6 +184,12 @@ function initializeDatabase() {
   echo "GRANT RELOAD ON *.* TO ${DOLI_DB_USER};" | mysql -u root -p${MYSQL_ROOT_PASSWORD} -h ${DOLI_DB_HOST} >/dev/null 2>&1
 }
 
+# Installs, restores or upgrades, then locks. The state of the database decides:
+#   - no Dolibarr tables   -> restore from S3 when DOLI_INIT_FROM_S3 is true, else a new one
+#   - older major version  -> upgrade
+#   - otherwise            -> nothing
+# Skipped once install.lock exists, so DOLI_INIT_FROM_S3 can stay true: a restart never
+# replaces the data of a working instance.
 function run() {
   initDolibarr
   echo "Current Version is : ${DOLI_VERSION}"
@@ -182,17 +199,32 @@ function run() {
 
     mysql -u ${DOLI_DB_USER} -p${DOLI_DB_PASSWORD} -h ${DOLI_DB_HOST} -P ${DOLI_DB_HOST_PORT} ${DOLI_DB_NAME} -e "SELECT Q.LAST_INSTALLED_VERSION FROM (SELECT INET_ATON(CONCAT(value, REPEAT('.0', 3 - CHAR_LENGTH(value) + CHAR_LENGTH(REPLACE(value, '.', ''))))) as VERSION_ATON, value as LAST_INSTALLED_VERSION FROM llx_const WHERE name IN ('MAIN_VERSION_LAST_INSTALL', 'MAIN_VERSION_LAST_UPGRADE') and entity=0) Q ORDER BY VERSION_ATON DESC LIMIT 1" >/tmp/lastinstall.result 2>&1
     r=$?
+    # Left by initfrom-s3 when it was interrupted: the database answers but is incomplete.
+    if [[ -f /var/www/dolidock/documents/.restore-in-progress ]]; then
+      if ! is_boolean_yes "${DOLI_INIT_FROM_S3}"; then
+        echo "[INIT] => a restore was interrupted: set DOLI_INIT_FROM_S3=true again, or empty both volumes" >&2
+        exit 1
+      fi
+      r=1
+    fi
     if [[ ${r} -ne 0 ]]; then
       if ! is_boolean_yes "${DOLI_INIT_FROM_S3}"; then
         echo "Initializing database from scratch ..."
         initializeDatabase
       else
-        /usr/local/bin/initfrom-s3
-        #FROM_VERSION=$(mysql -N -u ${DOLI_DB_USER} -p${DOLI_DB_PASSWORD} -h ${DOLI_DB_HOST} -P ${DOLI_DB_HOST_PORT} ${DOLI_DB_NAME} -e "SELECT Q.LAST_INSTALLED_VERSION FROM (SELECT INET_ATON(CONCAT(value, REPEAT('.0', 3 - CHAR_LENGTH(value) + CHAR_LENGTH(REPLACE(value, '.', ''))))) as VERSION_ATON, value as LAST_INSTALLED_VERSION FROM llx_const WHERE name IN ('MAIN_VERSION_LAST_INSTALL', 'MAIN_VERSION_LAST_UPGRADE') and entity=0) Q ORDER BY VERSION_ATON DESC LIMIT 1")
-        if version_gt ${DOLI_VERSION} ${DOLI_ACTUAL_VERSION} ; then
+        # Stopping here keeps the installation unlocked, so that the next start tries again.
+        /usr/local/bin/initfrom-s3 || exit 1
+        # Read now: DOLI_ACTUAL_VERSION was read when this script started, from an empty database.
+        RESTORED_VERSION=$(mysql -N -u ${DOLI_DB_USER} -p${DOLI_DB_PASSWORD} -h ${DOLI_DB_HOST} -P ${DOLI_DB_HOST_PORT} ${DOLI_DB_NAME} -e "SELECT Q.LAST_INSTALLED_VERSION FROM (SELECT INET_ATON(CONCAT(value, REPEAT('.0', 3 - CHAR_LENGTH(value) + CHAR_LENGTH(REPLACE(value, '.', ''))))) as VERSION_ATON, value as LAST_INSTALLED_VERSION FROM llx_const WHERE name IN ('MAIN_VERSION_LAST_INSTALL', 'MAIN_VERSION_LAST_UPGRADE') and entity=0) Q ORDER BY VERSION_ATON DESC LIMIT 1")
+        MAJORS_BEHIND=$((${DOLI_VERSION%%.*} - ${RESTORED_VERSION%%.*}))
+        if [[ ${MAJORS_BEHIND} -eq 1 ]]; then
           migrateDatabase
+        elif [[ ${MAJORS_BEHIND} -gt 1 ]]; then
+          # Dolibarr only supports one major version at a time. Started anyway, because
+          # migrateStepwise has to be run by hand in this container.
+          echo "[INIT] => the backup is ${MAJORS_BEHIND} major versions behind (DB=${RESTORED_VERSION}, APP=${DOLI_VERSION}): run migrateStepwise" >&2
         else
-          echo "Schema update is not required DB=${DOLI_ACTUAL_VERSION}, APP=${DOLI_VERSION}... Enjoy !!"
+          echo "Schema update is not required DB=${RESTORED_VERSION}, APP=${DOLI_VERSION}... Enjoy !!"
         fi
       fi
 
@@ -212,6 +244,7 @@ function run() {
   fi
 }
 
+# Each of these can also be given as a file, with the suffix _FILE (Docker secrets).
 DOLI_DB_USER=$(get_env_value 'DOLI_DB_USER' 'doli')
 DOLI_DB_PASSWORD=$(get_env_value 'DOLI_DB_PASSWORD' 'doli_pass')
 DOLI_ADMIN_LOGIN=$(get_env_value 'DOLI_ADMIN_LOGIN' 'admin')
@@ -226,6 +259,8 @@ run
 
 set -e
 
+# With DOLI_CRON, the container only runs the scheduled jobs of Dolibarr and serves no page.
+# The output goes to process 1 so that it shows in the logs of the container.
 if [[ ${DOLI_CRON} -eq 1 ]]; then
   echo "PATH=\$PATH:/usr/local/bin" >/etc/cron.d/dolibarr
   echo "*/5 * * * * root /bin/su www-data -s /bin/sh -c '/var/www/scripts/cron/cron_run_jobs.php ${DOLI_CRON_KEY} ${DOLI_CRON_USER}' > /proc/1/fd/1 2> /proc/1/fd/2" >>/etc/cron.d/dolibarr
@@ -233,12 +268,14 @@ if [[ ${DOLI_CRON} -eq 1 ]]; then
   exit 0
 fi
 
+# Weekly backup by e-mail, only when a sender is configured.
 if [[ -n ${BACKUP_FROM} ]]; then
   echo "PATH=\$PATH:/usr/local/bin" >/etc/cron.d/autobackup
   echo "0 0 * * 0 root /usr/local/bin/autobackup" >>/etc/cron.d/autobackup
   cron
 fi
 
+# Arguments starting with a dash are options for Apache, not a command to run.
 if [ "${1#-}" != "$1" ]; then
   set -- apache2-foreground "$@"
 fi

@@ -156,6 +156,7 @@ Key environment variables and their descriptions:
 | DOLI_DB_NAME | Database name | dolibarr |
 | MYSQL_ROOT_PASSWORD | MySQL root password | rootpassword |
 | DOLI_INIT_FROM_S3 | Enable init from S3 | true |
+| DOLI_INSTANCE_UNIQUE_ID | Encryption key of the bank details, see [Changing the address](#changing-the-address) | (random) |
 | BACKUPFROM | Email address for backups | <no-reply@example.org> |
 | BACKUPTO | Recipient of backup emails | <admin@example.org> |
 
@@ -197,7 +198,26 @@ To initialize Dolibarr from an S3 backup:
 | S3_DOLIDOCK_FILE | Specific backup file (optional) |
 | CRYPTOKEN | Decryption password |
 
-The system will automatically find the latest backup file if S3_DOLIDOCK_FILE is not specified.
+The system will automatically find the latest backup file if S3_DOLIDOCK_FILE is not specified. "Latest" is the date of the object, not its name: keep only backups of this instance in the folder.
+
+The archive (`tar.xz`, encrypted when it ends with `.enc`) must contain one `*.sql` dump and `documents/`. The dump is loaded into `DOLI_DB_NAME`, whatever the name of the original database.
+
+- The restore only runs on an empty database, so `DOLI_INIT_FROM_S3` can stay `true`.
+- If it fails, the container stops and tries again at the next start. Read the lines `[RESTORE]` of its log.
+- A backup that is one major version behind is upgraded. Further behind, run `migrateStepwise` in the container.
+
+#### Changing the address
+
+Dolibarr encrypts bank details with an identifier that this image computes from `DOLI_URL_ROOT`. A backup restored on another address therefore has unreadable bank details, unless the identifier is fixed with `DOLI_INSTANCE_UNIQUE_ID` (chart value `dolidock.doliInstanceUniqueId`):
+
+| Instance | Value |
+|----------|-------|
+| New | a random value: `openssl rand -hex 20` |
+| Existing, about to change address | the current one: `echo "$OLD_DOLI_URL_ROOT" \| sha1sum \| cut -d ' ' -f 1` |
+
+Store it like a password. The computed value can be guessed by anyone who knows the address, so a random one is safer.
+
+To replace the key of an instance that holds data, give both, separated by a comma: `new,old`. Dolibarr encrypts with the first and also tries the others to decrypt. Removing the old one loses what was not saved again since.
 
 ## Maintenance Operations
 
