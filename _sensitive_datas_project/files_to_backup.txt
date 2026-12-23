@@ -1,0 +1,4 @@
+.vscode/settings.json
+.vscode/okteto-kube.config
+sctg-doli-lab.yaml
+.env
