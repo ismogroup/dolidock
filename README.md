@@ -204,7 +204,7 @@ The archive (`tar.xz`, encrypted when it ends with `.enc`) must contain one `*.s
 
 - The restore only runs on an empty database, so `DOLI_INIT_FROM_S3` can stay `true`.
 - If it fails, the container stops and tries again at the next start. Read the lines `[RESTORE]` of its log.
-- A backup that is one major version behind is upgraded. Further behind, run `migrateStepwise` in the container.
+- A backup that is one major version behind, or less, is upgraded. Further behind, run `migrateStepwise` in the container.
 
 #### Changing the address
 
@@ -242,15 +242,16 @@ mysql_shell  # Open MySQL shell
 
 ### Updating Dolibarr
 
-To update an existing installation:
+Change the image tag. At startup, the container compares its version with the one of the database:
 
-1. Find your pod: `kubectl get pods`
-2. Connect to the pod: `kubectl exec -it dolidock-pod-name -- bash`
-3. Remove the lock file: `rm /var/www/dolidock/documents/install.lock`
-4. Restart the cluster and follow the UI instructions
-5. After updating, recreate the lock file: `echo "" > /var/www/dolidock/documents/install.lock`
+| Database | At startup |
+|----------|------------|
+| Same major version (24.0.2 → 24.0.4) | upgraded automatically |
+| Older major version (23.x → 24.x) | nothing: the site stays closed until you run `automigrate` in the container, or `migrateStepwise` for more than one major version |
 
-A helper script is available: upgrade-helper.sh
+The upgrade first saves the database in `documents/dump.sql`, and writes its messages to `documents/migration_error.html`. Make a real backup before changing the tag all the same.
+
+With several replicas, scale down to one during the update, so that a single container upgrades the database.
 
 ### Backup and Restore
 

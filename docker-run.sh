@@ -1,5 +1,7 @@
 #!/bin/bash
 
+# Used by the functions of migrate2. The Helm chart sets it, a plain `docker run` does not.
+export WORKDIR=${WORKDIR:-/var/www/dolidock}
 source /usr/local/bin/migrate2
 
 # usage: get_env_value VAR [DEFAULT]
@@ -184,63 +186,85 @@ function initializeDatabase() {
   echo "GRANT RELOAD ON *.* TO ${DOLI_DB_USER};" | mysql -u root -p${MYSQL_ROOT_PASSWORD} -h ${DOLI_DB_HOST} >/dev/null 2>&1
 }
 
-# Installs, restores or upgrades, then locks. The state of the database decides:
+# Prints the version recorded in the database. Fails when there is no Dolibarr in it.
+function databaseVersion() {
+  mysql -N -u ${DOLI_DB_USER} -p${DOLI_DB_PASSWORD} -h ${DOLI_DB_HOST} -P ${DOLI_DB_HOST_PORT} ${DOLI_DB_NAME} -e "SELECT Q.LAST_INSTALLED_VERSION FROM (SELECT INET_ATON(CONCAT(value, REPEAT('.0', 3 - CHAR_LENGTH(value) + CHAR_LENGTH(REPLACE(value, '.', ''))))) as VERSION_ATON, value as LAST_INSTALLED_VERSION FROM llx_const WHERE name IN ('MAIN_VERSION_LAST_INSTALL', 'MAIN_VERSION_LAST_UPGRADE') and entity=0) Q ORDER BY VERSION_ATON DESC LIMIT 1" 2>/dev/null
+}
+
+# Brings the database to the version of the image. Needed even for a corrective version: while the
+# two differ, Dolibarr sends every page to the installer, which install.lock keeps closed.
+# migrateDatabase saves the database first, in documents/dump.sql.
+#   $1 - most major versions to cross without asking: 0 or 1
+function upgradeDatabase() {
+  local FROM MAJORS
+  # A development image has no number to compare.
+  [[ ${DOLI_VERSION} == "develop" ]] && return 0
+  FROM=$(databaseVersion)
+  if ! version_gt ${DOLI_VERSION} ${FROM}; then
+    echo "Schema update is not required DB=${FROM}, APP=${DOLI_VERSION}... Enjoy !!"
+    return 0
+  fi
+  MAJORS=$((${DOLI_VERSION%%.*} - ${FROM%%.*}))
+  if [[ ${MAJORS} -gt $1 ]]; then
+    # Started anyway: the commands have to be run by hand in this container.
+    echo "[INIT] => DB=${FROM}, APP=${DOLI_VERSION}: major upgrade to run by hand, one major version at a time (automigrate, or migrateStepwise)" >&2
+    return 0
+  fi
+  migrateDatabase
+  # Checked here, because the upgrade scripts are piped and their failure can go unnoticed.
+  FROM=$(databaseVersion)
+  if version_gt ${DOLI_VERSION} ${FROM}; then
+    echo "[INIT] => ERROR: the upgrade failed, the database is still at ${FROM}: see documents/migration_error.html" >&2
+  fi
+}
+
+# Installs, restores or upgrades, then locks:
 #   - no Dolibarr tables   -> restore from S3 when DOLI_INIT_FROM_S3 is true, else a new one
-#   - older major version  -> upgrade
+#   - older database       -> upgrade
 #   - otherwise            -> nothing
-# Skipped once install.lock exists, so DOLI_INIT_FROM_S3 can stay true: a restart never
-# replaces the data of a working instance.
+# Once install.lock exists, only corrective upgrades (24.0.2 -> 24.0.4) are still made. So
+# DOLI_INIT_FROM_S3 can stay true: a restart never replaces the data of a working instance.
 function run() {
+  # Left by initfrom-s3 when it was interrupted: the database answers but is incomplete. It
+  # wins over install.lock, which may be a file of the archive already copied.
+  local MARKER=/var/www/dolidock/documents/.restore-in-progress
+  local LOCK=/var/www/dolidock/documents/install.lock
   initDolibarr
   echo "Current Version is : ${DOLI_VERSION}"
 
-  if [[ ${DOLI_INSTALL_AUTO} -eq 1 && ${DOLI_CRON} -ne 1 && ! -f /var/www/dolidock/documents/install.lock && ${DOLI_DB_TYPE} != "pgsql" ]]; then
-    waitForDataBase
+  if [[ ${DOLI_INSTALL_AUTO} -ne 1 || ${DOLI_CRON} -eq 1 || ${DOLI_DB_TYPE} == "pgsql" ]]; then
+    return 0
+  fi
+  waitForDataBase
 
-    mysql -u ${DOLI_DB_USER} -p${DOLI_DB_PASSWORD} -h ${DOLI_DB_HOST} -P ${DOLI_DB_HOST_PORT} ${DOLI_DB_NAME} -e "SELECT Q.LAST_INSTALLED_VERSION FROM (SELECT INET_ATON(CONCAT(value, REPEAT('.0', 3 - CHAR_LENGTH(value) + CHAR_LENGTH(REPLACE(value, '.', ''))))) as VERSION_ATON, value as LAST_INSTALLED_VERSION FROM llx_const WHERE name IN ('MAIN_VERSION_LAST_INSTALL', 'MAIN_VERSION_LAST_UPGRADE') and entity=0) Q ORDER BY VERSION_ATON DESC LIMIT 1" >/tmp/lastinstall.result 2>&1
-    r=$?
-    # Left by initfrom-s3 when it was interrupted: the database answers but is incomplete.
-    if [[ -f /var/www/dolidock/documents/.restore-in-progress ]]; then
-      if ! is_boolean_yes "${DOLI_INIT_FROM_S3}"; then
-        echo "[INIT] => a restore was interrupted: set DOLI_INIT_FROM_S3=true again, or empty both volumes" >&2
-        exit 1
-      fi
-      r=1
-    fi
-    if [[ ${r} -ne 0 ]]; then
-      if ! is_boolean_yes "${DOLI_INIT_FROM_S3}"; then
-        echo "Initializing database from scratch ..."
-        initializeDatabase
-      else
-        # Stopping here keeps the installation unlocked, so that the next start tries again.
-        /usr/local/bin/initfrom-s3 || exit 1
-        # Read now: DOLI_ACTUAL_VERSION was read when this script started, from an empty database.
-        RESTORED_VERSION=$(mysql -N -u ${DOLI_DB_USER} -p${DOLI_DB_PASSWORD} -h ${DOLI_DB_HOST} -P ${DOLI_DB_HOST_PORT} ${DOLI_DB_NAME} -e "SELECT Q.LAST_INSTALLED_VERSION FROM (SELECT INET_ATON(CONCAT(value, REPEAT('.0', 3 - CHAR_LENGTH(value) + CHAR_LENGTH(REPLACE(value, '.', ''))))) as VERSION_ATON, value as LAST_INSTALLED_VERSION FROM llx_const WHERE name IN ('MAIN_VERSION_LAST_INSTALL', 'MAIN_VERSION_LAST_UPGRADE') and entity=0) Q ORDER BY VERSION_ATON DESC LIMIT 1")
-        MAJORS_BEHIND=$((${DOLI_VERSION%%.*} - ${RESTORED_VERSION%%.*}))
-        if [[ ${MAJORS_BEHIND} -eq 1 ]]; then
-          migrateDatabase
-        elif [[ ${MAJORS_BEHIND} -gt 1 ]]; then
-          # Dolibarr only supports one major version at a time. Started anyway, because
-          # migrateStepwise has to be run by hand in this container.
-          echo "[INIT] => the backup is ${MAJORS_BEHIND} major versions behind (DB=${RESTORED_VERSION}, APP=${DOLI_VERSION}): run migrateStepwise" >&2
-        else
-          echo "Schema update is not required DB=${RESTORED_VERSION}, APP=${DOLI_VERSION}... Enjoy !!"
-        fi
-      fi
-
+  if [[ -f ${LOCK} && ! -f ${MARKER} ]]; then
+    # An empty database with a lock is a mistake to look at, not an instance to create.
+    if databaseVersion >/dev/null; then
+      upgradeDatabase 0
     else
-      INSTALLED_VERSION=$(grep -v LAST_INSTALLED_VERSION /tmp/lastinstall.result)
-      echo "Last installed Version is : ${INSTALLED_VERSION}"
-      if [[ "$(echo ${INSTALLED_VERSION} | cut -d. -f1)" -lt "$(echo ${DOLI_VERSION} | cut -d. -f1)" ]]; then
-        migrateDatabase
-      else
-        echo "Schema update is not required ... Enjoy !!"
-      fi
+      echo "[INIT] => ERROR: install.lock exists but ${DOLI_DB_NAME} holds no Dolibarr" >&2
     fi
+    return 0
+  fi
 
-    if [[ ${DOLI_VERSION} != "develop" ]]; then
-      lockInstallation
+  if [[ -f ${MARKER} ]] || ! databaseVersion >/dev/null; then
+    if is_boolean_yes "${DOLI_INIT_FROM_S3}"; then
+      # Stopping here keeps the installation unlocked, so that the next start tries again.
+      /usr/local/bin/initfrom-s3 || exit 1
+      upgradeDatabase 1
+    elif [[ -f ${MARKER} ]]; then
+      echo "[INIT] => a restore was interrupted: set DOLI_INIT_FROM_S3=true again, or empty both volumes" >&2
+      exit 1
+    else
+      echo "Initializing database from scratch ..."
+      initializeDatabase
     fi
+  else
+    upgradeDatabase 1
+  fi
+
+  if [[ ${DOLI_VERSION} != "develop" ]]; then
+    lockInstallation
   fi
 }
 
