@@ -11,12 +11,15 @@ ARG DOLI_VERSION=24.0.4
 # Dolibarr/dolibarr-community-modules : module EInvoicing (facturation électronique, connecteur « Plateforme Agréée »).
 # Épinglé sur un commit pour des constructions reproductibles ; module 1.3.0 au 2026-10-08.
 ARG EINVOICING_REF=cf915aa83a8d22bf7eefbdea024277968345d943
+# Module Multi-entity: several companies in one instance. Pinned to a commit, for reproducible builds.
+ARG MULTI_ENTITY_REF=aabde691016ff6cba8390912a4b7fb3b77131aa9
 FROM  ismogroup/busybox:1.37.0-php-8.3-apache AS busyboxbuilder
 
 FROM php:8.5-apache-bookworm AS builder
 ARG TARGETARCH
 ARG DOLI_VERSION
 ARG EINVOICING_REF
+ARG MULTI_ENTITY_REF
 LABEL maintainer="Ronan <ronan.le_meillat@ismo-group.co.uk>"
 RUN echo "Run for $TARGETARCH" && \
     if [[ "$TARGETARCH" == "amd64" ]] ; then \
@@ -82,6 +85,12 @@ RUN mkdir -p /custom/htdocs/einvoicing /tmp/dcm && cd /tmp/dcm && git init -q . 
     && git checkout -q FETCH_HEAD \
     && cp -pr einvoicing/* /custom/htdocs/einvoicing/ \
     && rm -rf /tmp/dcm
+# Module Multi-entity (GPL fork of Multicompany). The core of Dolibarr imposes the name of the folder. It has
+# no effect until an administrator enables it. Its tests create companies and invoices: they stay out of the image.
+RUN mkdir -p /custom/htdocs/multicompany && cd /custom/htdocs/multicompany && git init -q . \
+    && git fetch -q --depth 1 https://github.com/ismogroup-co-uk/multi-entity.git ${MULTI_ENTITY_REF} \
+    && git checkout -q FETCH_HEAD \
+    && rm -rf .git test
 
 # Get Dolibarr
 FROM php:8.5-apache-bookworm

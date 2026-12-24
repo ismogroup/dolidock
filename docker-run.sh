@@ -142,6 +142,29 @@ function lockInstallation() {
   chmod 400 /var/www/dolidock/documents/install.lock
 }
 
+# Loads the lists every Dolibarr needs: countries, VAT rates, payment terms, accounting journals...
+# Follows the same rules as the official installer, install/step2.php:
+#   - __ENTITY__ stands for the company that owns the row, and is not SQL: MySQL refuses the line.
+#     1 is the first company, the only one of a new instance.
+#   - the accounts of a chart are loaded by Dolibarr when somebody chooses this chart, and the
+#     files with a dash (llx_xxx-module.sql) when the module is enabled.
+# Errors are shown but do not stop the installation: --force goes on with the next line, so that one
+# refused row does not cost the rest of its file.
+function loadReferenceData() {
+  local fileSQL name
+  for fileSQL in /var/www/dolidock/html/install/mysql/data/llx_*.sql; do
+    name=$(basename ${fileSQL})
+    if [[ ${name} == *-* || ${name} == llx_accounting_account_* ]]; then
+      continue
+    fi
+    echo "Importing data from ${name} ..."
+    # Only whole lines of comment are removed: some texts, such as signatures of e-mails, contain "--".
+    sed '/^--/d; s/__ENTITY__/1/g' ${fileSQL} |
+      mysql --force --default-character-set=utf8mb4 -u ${DOLI_DB_USER} -p${DOLI_DB_PASSWORD} -h ${DOLI_DB_HOST} -P ${DOLI_DB_HOST_PORT} ${DOLI_DB_NAME} 2>&1 |
+      grep -v "Using a password on the command line"
+  done
+}
+
 # Creates an empty Dolibarr: tables, reference data, administrator account and first settings.
 function initializeDatabase() {
   for fileSQL in /var/www/dolidock/html/install/mysql/tables/*.sql; do
@@ -164,11 +187,7 @@ function initializeDatabase() {
     mysql -u ${DOLI_DB_USER} -p${DOLI_DB_PASSWORD} -h ${DOLI_DB_HOST} -P ${DOLI_DB_HOST_PORT} ${DOLI_DB_NAME} <${fileSQL} >/dev/null 2>&1
   done
 
-  for fileSQL in /var/www/dolidock/html/install/mysql/data/*.sql; do
-    echo "Importing data from $(basename ${fileSQL}) ..."
-    sed -i 's/--.*//g;' ${fileSQL}
-    mysql -u ${DOLI_DB_USER} -p${DOLI_DB_PASSWORD} -h ${DOLI_DB_HOST} -P ${DOLI_DB_HOST_PORT} ${DOLI_DB_NAME} <${fileSQL} >/dev/null 2>&1
-  done
+  loadReferenceData
 
   echo "Create SuperAdmin account ..."
   pass_crypted=$(echo -n ${DOLI_ADMIN_PASSWORD} | md5sum | awk '{print $1}')

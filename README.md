@@ -53,6 +53,7 @@ Dolibarr ERP & CRM is a modern software package to manage your organization's ac
 - Horizontal scaling with shared PHP sessions (tested up to 4 replicas)
 - PHP Memcached support for improved performance
 - Includes all Dolicloud/DoliMods modules
+- Includes [Multi-entity](https://github.com/ismogroup-co-uk/multi-entity), to manage several companies in one instance (enable it in *Setup > Modules*)
 - Multi-architecture support (linux/amd64 and linux/arm64)
 - Automatic database migration
 - Automatic email backups
@@ -302,6 +303,15 @@ Access the database via phpMyAdmin:
 
 - Users and Groups module may not be automatically active. Enable it manually.
 - Some UI warnings may appear in the frontend.
+- Instances installed by an image older than 24.0.4.2 have no VAT rate, accounting journal or type of leave. Restored instances have those of their backup. To check: `SELECT COUNT(*) FROM llx_c_tva`. To repair, run in the container:
+
+  ```sh
+  php -r 'require "/var/www/dolidock/html/master.inc.php"; require_once DOL_DOCUMENT_ROOT."/core/lib/admin.lib.php";
+  foreach (["c_tva", "accounting_journal", "c_holiday_types"] as $t) {
+    if (!$db->num_rows($db->query("SELECT rowid FROM llx_$t LIMIT 1"))) run_sql(DOL_DOCUMENT_ROOT."/install/mysql/data/llx_$t.sql", 1, 1, 1);
+  }'
+  ```
+
 - DOLI_DB_USER may need RELOAD privilege granted manually.
 
 ## Building Locally
