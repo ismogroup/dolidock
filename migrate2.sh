@@ -134,6 +134,16 @@ function restoreDatabase(){
 }
 
 ########################
+# Gives the documents back to the web server. The upgrade scripts run as root, so the folders they create
+# (medias/, */temp) would otherwise refuse Dolibarr's own writes until the next start of the container,
+# which is the only other moment where the owners are set.
+# Arguments: none
+# Returns: the status of chown
+function _restoreDocumentsOwner() {
+    chown -R www-data:www-data $WORKDIR/documents
+}
+
+########################
 # Migrate the database to the current version
 # Arguments:
 #   None
@@ -154,12 +164,19 @@ function migrateDatabase() {
     echo "" >$WORKDIR/documents/migration_error.html
     pushd $WORKDIR/html/install >/dev/null
     rm -f $WORKDIR/documents/install.lock
-    php upgrade.php ${FROM_VERSION} ${TARGET_VERSION} 2>&1 | tee -a $WORKDIR/documents/migration_error.html | sed -e 's/<[^>]*>//g' -e '/^<!--.*$/d' -e '/^.*-->$/d' -e '/^$/d' &&
-        php upgrade2.php ${FROM_VERSION} ${TARGET_VERSION} 2>&1 | tee -a $WORKDIR/documents/migration_error.html | sed -e 's/<[^>]*>//g' -e '/^<!--.*$/d' -e '/^.*-->$/d' -e '/^$/d' &&
-        php step5.php ${FROM_VERSION} ${TARGET_VERSION} 2>&1 | tee -a $WORKDIR/documents/migration_error.html | sed -e 's/<[^>]*>//g' -e '/^<!--.*$/d' -e '/^.*-->$/d' -e '/^$/d'
+    # pipefail, in a sub-shell to leave the settings of the caller unchanged: the status of each pipeline would
+    # otherwise be the one of sed, and a failed upgrade would pass for a success, without the restore below.
+    (
+        set -o pipefail
+        php upgrade.php ${FROM_VERSION} ${TARGET_VERSION} 2>&1 | tee -a $WORKDIR/documents/migration_error.html | sed -e 's/<[^>]*>//g' -e '/^<!--.*$/d' -e '/^.*-->$/d' -e '/^$/d' &&
+            php upgrade2.php ${FROM_VERSION} ${TARGET_VERSION} 2>&1 | tee -a $WORKDIR/documents/migration_error.html | sed -e 's/<[^>]*>//g' -e '/^<!--.*$/d' -e '/^.*-->$/d' -e '/^$/d' &&
+            php step5.php ${FROM_VERSION} ${TARGET_VERSION} 2>&1 | tee -a $WORKDIR/documents/migration_error.html | sed -e 's/<[^>]*>//g' -e '/^<!--.*$/d' -e '/^.*-->$/d' -e '/^$/d'
+    )
     r=$?
     echo "" >$WORKDIR/documents/install.lock && chown www-data:www-data $WORKDIR/html/conf/conf.php && chmod 400 $WORKDIR/html/conf/conf.php
     popd >/dev/null
+    # Before testing the result: a failed upgrade leaves root-owned folders too.
+    _restoreDocumentsOwner
 
     if [[ ${r} -ne 0 ]]; then
         echo "Migration failed ... Restoring DB ... check file $WORKDIR/documents/migration_error.html for more info on error ..."
@@ -232,6 +249,7 @@ function migrateStepwise() {
             echo "Intermediate step ${TAG} failed ... Restoring DB from ${SAFE} ..."
             restoreDatabase $WORKDIR/documents/${SAFE}
             echo "" >$WORKDIR/documents/install.lock && chown www-data:www-data $WORKDIR/documents/install.lock && chmod 400 $WORKDIR/documents/install.lock
+            _restoreDocumentsOwner
             return 1
         fi
         rm -rf ${TREE}

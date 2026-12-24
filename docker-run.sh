@@ -211,7 +211,7 @@ function upgradeDatabase() {
     return 0
   fi
   migrateDatabase
-  # Checked here, because the upgrade scripts are piped and their failure can go unnoticed.
+  # Checked here, because an upgrade script can exit with success without having done its work.
   FROM=$(databaseVersion)
   if version_gt ${DOLI_VERSION} ${FROM}; then
     echo "[INIT] => ERROR: the upgrade failed, the database is still at ${FROM}: see documents/migration_error.html" >&2

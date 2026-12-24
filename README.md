@@ -249,7 +249,7 @@ Change the image tag. At startup, the container compares its version with the on
 | Same major version (24.0.2 → 24.0.4) | upgraded automatically |
 | Older major version (23.x → 24.x) | nothing: the site stays closed until you run `automigrate` in the container, or `migrateStepwise` for more than one major version |
 
-The upgrade first saves the database in `documents/dump.sql`, and writes its messages to `documents/migration_error.html`. Make a real backup before changing the tag all the same.
+The upgrade first saves the database in `documents/dump.sql`, and writes its messages to `documents/migration_error.html`. If one of the upgrade scripts fails, the database is restored from that save. Make a real backup before changing the tag all the same.
 
 With several replicas, scale down to one during the update, so that a single container upgrades the database.
 
