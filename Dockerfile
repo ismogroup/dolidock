@@ -13,8 +13,8 @@ ARG DOLI_VERSION=24.0.4
 ARG EINVOICING_REF=cf915aa83a8d22bf7eefbdea024277968345d943
 # Module Multi-entity: several companies in one instance. Pinned to a commit, for reproducible builds.
 ARG MULTI_ENTITY_REF=153cb3bfbc97e97e8df8739e7b336e25d7cf3fe8
-# Module EssentialDocs: modern PDF models. Pinned to a commit, for the same reason (version 24.0.2).
-ARG ESSENTIALDOCS_REF=061fc7eda7ace5c852c3da82446950c3193af733
+# Module EssentialDocs: modern PDF models. Pinned to a commit, for the same reason (version 24.0.3).
+ARG ESSENTIALDOCS_REF=0b9f38825bba30aa872802a00f703b54a61e83c9
 FROM  ismogroup/busybox:1.37.0-php-8.3-apache AS busyboxbuilder
 
 FROM php:8.5-apache-bookworm AS builder
