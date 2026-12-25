@@ -13,6 +13,8 @@ ARG DOLI_VERSION=24.0.4
 ARG EINVOICING_REF=cf915aa83a8d22bf7eefbdea024277968345d943
 # Module Multi-entity: several companies in one instance. Pinned to a commit, for reproducible builds.
 ARG MULTI_ENTITY_REF=acc4d9aadedb38b3af86e2e97edd31ea408a1b34
+# Module EssentialDocs: modern PDF models. Pinned to a commit, for the same reason (version 24.0.0).
+ARG ESSENTIALDOCS_REF=0dbad336d82da7cdfb4b4c51128f529cec5b3008
 FROM  ismogroup/busybox:1.37.0-php-8.3-apache AS busyboxbuilder
 
 FROM php:8.5-apache-bookworm AS builder
@@ -20,6 +22,7 @@ ARG TARGETARCH
 ARG DOLI_VERSION
 ARG EINVOICING_REF
 ARG MULTI_ENTITY_REF
+ARG ESSENTIALDOCS_REF
 LABEL maintainer="Ronan <ronan.le_meillat@ismo-group.co.uk>"
 RUN echo "Run for $TARGETARCH" && \
     if [[ "$TARGETARCH" == "amd64" ]] ; then \
@@ -89,6 +92,12 @@ RUN mkdir -p /custom/htdocs/einvoicing /tmp/dcm && cd /tmp/dcm && git init -q . 
 # no effect until an administrator enables it. Its tests create companies and invoices: they stay out of the image.
 RUN mkdir -p /custom/htdocs/multicompany && cd /custom/htdocs/multicompany && git init -q . \
     && git fetch -q --depth 1 https://github.com/ismogroup-co-uk/multi-entity.git ${MULTI_ENTITY_REF} \
+    && git checkout -q FETCH_HEAD \
+    && rm -rf .git test
+# Module EssentialDocs: models for invoices, quotes, orders and delivery notes. The standard models stay the default ones
+# until an administrator enables it and chooses them. Its tests create documents: they stay out of the image.
+RUN mkdir -p /custom/htdocs/essentialdocs && cd /custom/htdocs/essentialdocs && git init -q . \
+    && git fetch -q --depth 1 https://github.com/ismogroup-co-uk/essentialdocs.git ${ESSENTIALDOCS_REF} \
     && git checkout -q FETCH_HEAD \
     && rm -rf .git test
 

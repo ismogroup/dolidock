@@ -54,6 +54,7 @@ Dolibarr ERP & CRM is a modern software package to manage your organization's ac
 - PHP Memcached support for improved performance
 - Includes all Dolicloud/DoliMods modules
 - Includes [Multi-entity](https://github.com/ismogroup-co-uk/multi-entity), to manage several companies in one instance (enable it in *Setup > Modules*; [user manual](https://github.com/ismogroup-co-uk/multi-entity/blob/main/doc/user/README.md)). After an update, disable it then enable it again
+- Includes [EssentialDocs](https://github.com/ismogroup-co-uk/essentialdocs), modern PDF models for invoices, quotes, orders and delivery notes (enable it in *Setup > Modules*, then choose the models on its setup page; [user manual](https://github.com/ismogroup-co-uk/essentialdocs/blob/main/doc/user/README.md))
 - Multi-architecture support (linux/amd64 and linux/arm64)
 - Automatic database migration
 - Automatic email backups
