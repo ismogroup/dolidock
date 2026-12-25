@@ -12,7 +12,7 @@ ARG DOLI_VERSION=24.0.4
 # Épinglé sur un commit pour des constructions reproductibles ; module 1.3.0 au 2026-10-08.
 ARG EINVOICING_REF=cf915aa83a8d22bf7eefbdea024277968345d943
 # Module Multi-entity: several companies in one instance. Pinned to a commit, for reproducible builds.
-ARG MULTI_ENTITY_REF=aabde691016ff6cba8390912a4b7fb3b77131aa9
+ARG MULTI_ENTITY_REF=acc4d9aadedb38b3af86e2e97edd31ea408a1b34
 FROM  ismogroup/busybox:1.37.0-php-8.3-apache AS busyboxbuilder
 
 FROM php:8.5-apache-bookworm AS builder
